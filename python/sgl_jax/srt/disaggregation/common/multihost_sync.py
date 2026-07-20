@@ -17,6 +17,19 @@ from sgl_jax.srt.disaggregation.base.kv_manager import KVPoll
 
 _SYNC_MAX_INFLIGHT = 256
 
+# Mask bootstrap_room ids to a positive 31-bit int so they survive an int32
+# buffer. ``multihost_utils.process_allgather`` on TPU silently downcasts the
+# int64 buffer to int32 when JAX_ENABLE_X64 is unset, truncating 63-bit
+# ``bootstrap_room`` ids and desyncing the per-NP terminal-room sets. Masking
+# to 31 bits on both the buffer side (here) and the compare side (the decode
+# drain loop) makes agreement deterministic regardless of x64. The room space
+# is only used for the <=256 in-flight window, so a 31-bit collision is
+# negligible and strictly better than the previous silent full downcast.
+def _room_to_i32(room: int) -> int:
+    """Return ``room`` masked to a positive int32 (low 31 bits)."""
+
+    return int(room & 0x7FFFFFFF)
+
 
 def synced_terminal_rooms(
     entries: Iterable,
@@ -25,6 +38,10 @@ def synced_terminal_rooms(
 ) -> tuple[set[int], set[int]]:
     """Return ``(success_rooms, failed_rooms)`` agreed across all processes.
 
+    The returned room ids are **masked** via :func:`_room_to_i32`; callers must
+    mask ``bootstrap_room`` the same way before membership-testing against the
+    returned sets.
+
     ``poll_fn`` is wrapped in a try/except so a per-NP receiver exception
     becomes FAILED instead of skipping the allgather (which would desync
     the SPMD program counter).
@@ -32,7 +49,10 @@ def synced_terminal_rooms(
 
     from jax.experimental import multihost_utils
 
-    local = np.full((_SYNC_MAX_INFLIGHT, 2), -1, dtype=np.int64)
+    # int32 buffer: process_allgather downcasts int64->int32 on TPU without
+    # JAX_ENABLE_X64, so store already-masked int32 room ids to avoid a silent,
+    # nondeterministic truncation across NPs.
+    local = np.full((_SYNC_MAX_INFLIGHT, 2), -1, dtype=np.int32)
     for i, e in enumerate(entries):
         if i >= _SYNC_MAX_INFLIGHT:
             break
@@ -43,7 +63,7 @@ def synced_terminal_rooms(
             st = poll_fn(e)
         except Exception:
             st = KVPoll.FAILED
-        local[i, 0] = int(room)
+        local[i, 0] = _room_to_i32(room)
         local[i, 1] = 1 if st == KVPoll.SUCCESS else (-2 if st == KVPoll.FAILED else 0)
     gathered = multihost_utils.process_allgather(local)
     nproc = int(gathered.shape[0])

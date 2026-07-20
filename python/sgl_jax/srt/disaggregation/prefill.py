@@ -105,7 +105,7 @@ def local_kv_spec_for_pool(kv_pool, layer_num: int, padded_pages: int) -> jax.Sh
     from jax.sharding import PartitionSpec as _P
 
     pool_pspec = kv_pool.kv_sharding.spec
-    per_layer_tail = kv_pool.kv_buffer[0].shape[1:]
+    per_layer_tail = kv_pool.get_kv_buffer(kv_pool.start_layer).shape[1:]
     gshape = (layer_num, padded_pages) + per_layer_tail
     gspec = (None, None) + tuple(pool_pspec[1:])
     sharded_dims = [i for i, s in enumerate(gspec) if s is not None]
@@ -118,6 +118,24 @@ def local_kv_spec_for_pool(kv_pool, layer_num: int, padded_pages: int) -> jax.Sh
     lmesh = _Mesh(_np.asarray(ldev), ("_local",))
     lspec = _P(*("_local" if i == sd else None for i in range(len(gshape))))
     return jax.ShapeDtypeStruct(lshape, kv_pool.dtype, sharding=_NamedSharding(lmesh, lspec))
+
+
+def _swa_page_ids(full_page_ids, mapping, page_size: int, dp_rank: int = 0):
+    """Translate full-pool page ids to SWA-pool page ids.
+
+    A full page id maps to its page-head token slot (``* page_size``), which is
+    looked up in the allocator's ``full_to_swa_index_mapping`` to get the SWA
+    token slot, then divided back to a SWA page id. Page-aligned 1:1 because PD
+    forces disable_radix + no chunked prefill (every alloc is a page head) — the
+    same formula the raiden path uses in ``_extract_swa_block_ids_for_chunk``.
+
+    ``mapping`` is a single numpy array (dp_size==1) or a per-rank list (dp>1).
+    """
+    import numpy as _np
+
+    m = mapping[dp_rank] if isinstance(mapping, list) else mapping
+    full = _np.asarray(full_page_ids)
+    return (m[full.astype(_np.int64) * page_size] // page_size).astype(full.dtype)
 
 
 @dataclass
@@ -723,14 +741,33 @@ class SchedulerDisaggregationPrefillMixin:
         pool_pspec = kv_pool.kv_sharding.spec
         gather_pspec = _P(None, *pool_pspec[1:])
         gather_out_sharding = _NamedSharding(kv_pool.mesh, gather_pspec)
-        layer_buffers = [
-            kv_pool.get_kv_buffer(layer_id)
-            for layer_id in range(
-                kv_pool.start_layer,
-                kv_pool.start_layer + kv_pool.layer_num,
-            )
-        ]
-        layer_kvs = _jit_gather_all_layers(layer_buffers, page_indices, gather_out_sharding)
+        if hasattr(kv_pool, "swa_kv_pool"):
+            # Hybrid SWA: sliding-window layers live in a separate sub-pool with
+            # a different slot space, so gather each layer with the page ids for
+            # ITS pool (full pages for full layers, full_to_swa-translated pages
+            # for SWA layers). Layers stay in global order in one stacked payload;
+            # decode routes each back to its sub-pool via ``layers_mapping``. This
+            # requires full and SWA sub-pools to share a per-layer shape (kv heads
+            # replicated to tp size), which the decode-side write also assumes.
+            mapping = getattr(self.token_to_kv_pool_allocator, "full_to_swa_index_mapping", None)
+            dp_rank = int(getattr(req, "dp_rank", 0) or 0)
+            swa_page_ids = _swa_page_ids(page_ids, mapping, page_size, dp_rank)
+            swa_page_indices = jax.device_put(swa_page_ids, idx_sharding)
+            layer_kvs = []
+            for layer_id in range(kv_pool.start_layer, kv_pool.start_layer + kv_pool.layer_num):
+                _, is_swa_layer = kv_pool.layers_mapping[layer_id]
+                buf = kv_pool.get_kv_buffer(layer_id)
+                idx = swa_page_indices if is_swa_layer else page_indices
+                layer_kvs.append(_jit_gather_one_layer(buf, idx, gather_out_sharding))
+        else:
+            layer_buffers = [
+                kv_pool.get_kv_buffer(layer_id)
+                for layer_id in range(
+                    kv_pool.start_layer,
+                    kv_pool.start_layer + kv_pool.layer_num,
+                )
+            ]
+            layer_kvs = _jit_gather_all_layers(layer_buffers, page_indices, gather_out_sharding)
         if jax.process_count() > 1:
             # Multi-host: expose only this host's TP shard as a fully-addressable
             # local-mesh array; each P host registers its 1/nproc slice and the

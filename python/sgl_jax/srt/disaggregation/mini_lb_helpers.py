@@ -16,7 +16,11 @@ def maybe_wrap_ipv6_address(address: str) -> str:
 
 
 def generate_bootstrap_room() -> int:
-    return random.randint(0, 2**63 - 1)
+    # Bound to a positive int32 so bootstrap_room survives the int32 allgather
+    # buffer in synced_terminal_rooms (process_allgather downcasts int64->int32
+    # on TPU without JAX_ENABLE_X64). The sync layer also masks defensively, so
+    # rooms from other sources (e.g. tokenizer crc32) stay safe too.
+    return random.randint(0, 2**31 - 1)
 
 
 def align_bootstrap_room_to_prefill(
